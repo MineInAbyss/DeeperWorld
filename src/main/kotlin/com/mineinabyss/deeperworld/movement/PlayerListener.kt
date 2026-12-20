@@ -20,11 +20,13 @@ class PlayerListener : Listener {
     fun PlayerTeleportEvent.onPlayerTeleport() {
         if (player.gameMode == CREATIVE || !player.canMoveSections) return
         if (cause != ENDER_PEARL && cause != PlayerTeleportEvent.TeleportCause.CONSUMABLE_EFFECT) return
+        if (from.world !in deeperWorld.config.worlds) return
 
-        if (to.inSectionTransition) {
-            player.error("Teleportation is disabled between Layers and Sections.")
-            isCancelled = true
-        }
+        val toSection = to.section
+        if (toSection != null && toSection == from.section && !to.inSectionTransition) return
+
+        player.error("Teleportation is disabled between Layers and Sections.")
+        isCancelled = true
     }
 
     @EventHandler
