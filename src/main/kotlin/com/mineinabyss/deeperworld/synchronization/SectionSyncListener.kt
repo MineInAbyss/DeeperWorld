@@ -4,21 +4,27 @@ import com.github.shynixn.mccoroutine.bukkit.launch
 import com.mineinabyss.deeperworld.deeperWorld
 import com.mineinabyss.deeperworld.event.BlockSyncEvent
 import com.mineinabyss.deeperworld.event.SyncType
+import com.mineinabyss.deeperworld.movement.transition.TransitionKind
+import com.mineinabyss.deeperworld.movement.transition.TransitionKind.ASCEND
 import com.mineinabyss.deeperworld.sections.SectionRepository
 import com.mineinabyss.deeperworld.sections.correspondingLocation
 import com.mineinabyss.deeperworld.sections.inSectionOverlap
 import com.mineinabyss.idofront.events.call
 import com.mineinabyss.idofront.time.ticks
 import io.papermc.paper.event.block.BlockBreakBlockEvent
+import io.papermc.paper.event.block.CompostItemEvent
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.future.await
 import net.kyori.adventure.text.Component
+import net.minecraft.world.level.block.ComposterBlock
 import org.bukkit.Material
 import org.bukkit.Tag
 import org.bukkit.block.Block
 import org.bukkit.block.BlockFace
+import org.bukkit.block.Chest
 import org.bukkit.block.Container
+import org.bukkit.block.DecoratedPot
 import org.bukkit.block.ShulkerBox
 import org.bukkit.block.Sign
 import org.bukkit.block.TileState
@@ -26,12 +32,14 @@ import org.bukkit.block.data.Ageable
 import org.bukkit.block.data.Bisected
 import org.bukkit.block.data.Directional
 import org.bukkit.block.data.FaceAttachable
+import org.bukkit.block.data.Levelled
 import org.bukkit.block.data.Waterlogged
 import org.bukkit.block.data.type.Bed
 import org.bukkit.block.data.type.Sapling
 import org.bukkit.block.data.type.Stairs
 import org.bukkit.block.data.type.TrapDoor
 import org.bukkit.block.sign.Side
+import org.bukkit.craftbukkit.inventory.CraftInventory
 import org.bukkit.entity.EntityType
 import org.bukkit.event.EventHandler
 import org.bukkit.event.EventPriority
@@ -40,11 +48,14 @@ import org.bukkit.event.block.*
 import org.bukkit.event.entity.EntityChangeBlockEvent
 import org.bukkit.event.entity.EntityExplodeEvent
 import org.bukkit.event.entity.EntitySpawnEvent
+import org.bukkit.event.inventory.InventoryMoveItemEvent
 import org.bukkit.event.player.PlayerBucketEmptyEvent
 import org.bukkit.event.player.PlayerBucketFillEvent
 import org.bukkit.event.player.PlayerInteractEvent
 import org.bukkit.event.world.StructureGrowEvent
+import org.bukkit.inventory.BlockInventoryHolder
 import org.bukkit.inventory.EquipmentSlot
+import org.bukkit.inventory.Inventory
 
 /**
  * Synchronizes the overlap between sections
@@ -58,12 +69,25 @@ class SectionSyncListener(
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
     fun BlockBreakEvent.syncBlockBreak() {
-        sections.whenLinked(block) { linked ->
+        sections.whenLinked(block.location) { linkedLocation, transition ->
+            val linked = linkedLocation.block
             BlockSyncEvent(block, SyncType.BREAK).call {
+                // Redirected views skip vanilla's reach check and would otherwise stay open on the removed block
+                closeViewers(block)
+                closeViewers(linked)
+
+                val lowerCopy = if (transition == ASCEND) block else linked
+                discardLowerPotCopy(lowerCopy)
+                // Shulker boxes drop nothing when set to air, and the lower copy's own drop is suppressed below
+                (lowerCopy.getState(false) as? ShulkerBox)?.inventory?.let {
+                    it.toList().dropItems(lowerCopy.location, false)
+                    it.clear()
+                }
+
                 val state = linked.state
 
                 //if breaking from bottom container, drop items stored in top container here
-                if (state is Container && block.location.y > linked.location.y) {
+                if (state is BlockInventoryHolder && transition == ASCEND) {
                     val corrInv = state.inventory
                     if (state is ShulkerBox) {
                         isDropItems = false
@@ -114,14 +138,36 @@ class SectionSyncListener(
         }
     }
 
+    private fun closeViewers(block: Block) {
+        ownInventory(block)?.viewers?.toList()?.forEach { it.closeInventory() }
+    }
+
+    /** A double chest's combined inventory is rebuilt on every call, only the halves track viewers */
+    private fun ownInventory(block: Block): Inventory? {
+        val state = block.getState(false)
+        return (state as? Chest)?.blockInventory ?: (state as? BlockInventoryHolder)?.inventory
+    }
+
     @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
     fun BlockPlaceEvent.syncBlockPlace() {
         sections.whenLinked(block) { linked ->
             BlockSyncEvent(block, SyncType.PLACE).call {
                 copySupport(block, linked, SUPPORT_DEPTH)
                 linked.blockData = block.blockData
+                if (block.type == Material.DECORATED_POT) deeperWorld.launch {
+                    delay(1.ticks)
+                    copySherds(block, linked)
+                }
             }
         }
+    }
+
+    private fun copySherds(block: Block, linked: Block) {
+        val pot = block.getState(false) as? DecoratedPot ?: return
+        val linkedPot = linked.state as? DecoratedPot ?: return
+
+        pot.sherds.forEach(linkedPot::setSherd)
+        linkedPot.update(true, false)
     }
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
@@ -213,18 +259,29 @@ class SectionSyncListener(
 
     /** Synchronize explosions */
     @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
-    fun EntityExplodeEvent.syncExplosions() {
-        sections.forEachLinked(blockList()) { _, linked ->
+    fun EntityExplodeEvent.syncExplosions() = syncDestroyed(blockList())
+
+    /** Synchronize explosions */
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
+    fun BlockExplodeEvent.syncExplosions() = syncDestroyed(blockList())
+
+    private fun syncDestroyed(blocks: List<Block>) = blocks.forEach { block ->
+        sections.whenLinked(block.location) { linkedLocation, transition ->
+            val linked = linkedLocation.block
+            prepareDestroy(block, linked, transition)
             linked.type = Material.AIR
         }
     }
 
-    /** Synchronize explosions */
-    @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
-    fun BlockExplodeEvent.syncExplosions() {
-        sections.forEachLinked(blockList()) { _, linked ->
-            linked.type = Material.AIR
-        }
+    /** Leaves all contents in [block], whose own destruction then drops them, so setting [linked] to air drops nothing */
+    private fun prepareDestroy(block: Block, linked: Block, transition: TransitionKind) {
+        closeViewers(block)
+        closeViewers(linked)
+        discardLowerPotCopy(if (transition == ASCEND) block else linked)
+        val (from, to) = (ownInventory(linked) ?: return) to (ownInventory(block) ?: return)
+
+        from.filterNotNull().flatMap { to.addItem(it.clone()).values }.dropItems(block.location, false)
+        from.clear()
     }
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
@@ -237,15 +294,18 @@ class SectionSyncListener(
 
     @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
     fun EntityChangeBlockEvent.syncBlockChange() {
-        sections.whenLinked(block) { linked ->
-            // A block starting to fall sets its twin to air rather than dropping a second falling block, so only one ever lands
+        sections.whenLinked(block.location) { linkedLocation, transition ->
+            val linked = linkedLocation.block
+            // Projectiles shatter pots through this event
+            if (block.type == Material.DECORATED_POT) prepareDestroy(block, linked, transition)
+            // A block starting to fall sets its mirror to air rather than dropping a second falling block, so only one ever lands
             linked.blockData = this.blockData
         }
     }
 
     /**
-     * Gives the twin of [block] the support [block] stands or hangs on, when the sections drifted apart there.
-     * Otherwise the twin falls or pops off and that change syncs back, deleting [block].
+     * Gives the mirror of [block] the support [block] stands or hangs on, when the sections drifted apart there.
+     * Otherwise the mirror falls or pops off and that change syncs back, deleting [block].
      * Only fills replaceable space, and breaking either copy of the support syncs as air, so nothing drops twice
      */
     private fun copySupport(block: Block, linked: Block, depth: Int) {
@@ -254,7 +314,7 @@ class SectionSyncListener(
         val support = block.getRelative(face)
         val linkedSupport = linked.getRelative(face)
         if (support.isReplaceable || !linkedSupport.isReplaceable || linkedSupport.blockData == support.blockData) return
-        // A container twin would start out empty and unprotected
+        // A container mirror would start out empty and unprotected
         if (support.getState(false) is TileState) return
         copySupport(support, linkedSupport, depth - 1)
         linkedSupport.setBlockData(support.blockData, false)
@@ -279,6 +339,49 @@ class SectionSyncListener(
     @EventHandler
     fun InventoryBlockStartEvent.onFurnaceStart() {
         sections.whenLinked(block) { linked -> syncLaterLoadingAsync(block, linked) }
+    }
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.HIGHEST)
+    fun PlayerInteractEvent.syncComposterUse() {
+        val block = clickedBlock ?: return
+        if (action != Action.RIGHT_CLICK_BLOCK || block.type != Material.COMPOSTER) return
+        val holdsItem = !player.inventory.itemInMainHand.isEmpty || !player.inventory.itemInOffHand.isEmpty
+        if (player.isSneaking && holdsItem) return
+
+        sections.whenLinked(block.location) { linkedLocation, transition ->
+            val linked = linkedLocation.block
+            if (linked.type != Material.COMPOSTER) return@whenLinked
+
+            // Hoppers only use the upper copy, a lower one that lags behind would hand out the same bone meal again
+            if (transition == ASCEND && block.blockData != linked.blockData) {
+                block.blockData = linked.blockData
+                isCancelled = true
+                return@whenLinked
+            }
+
+            // Players emptying a composter fire no EntityChangeBlockEvent
+            val data = linked.blockData as Levelled
+            if (data.level == data.maximumLevel) linked.blockData = data.apply { level = 0 }
+        }
+    }
+
+    @EventHandler
+    fun CompostItemEvent.syncComposterFill() = syncComposterNextTick(block)
+
+    @EventHandler(ignoreCancelled = true, priority = EventPriority.MONITOR)
+    fun InventoryMoveItemEvent.syncComposterEmpty() {
+        if ((source as? CraftInventory)?.inventory !is ComposterBlock.OutputContainer) return
+
+        syncComposterNextTick(source.location?.block ?: return)
+    }
+
+    private fun syncComposterNextTick(block: Block) {
+        sections.whenLinked(block) { linked ->
+            deeperWorld.launch {
+                delay(1.ticks)
+                if (block.type == Material.COMPOSTER && linked.type == Material.COMPOSTER) linked.blockData = block.blockData
+            }
+        }
     }
 
     /** Removes Iron Golem and Wither summons in corresponding section location due to duping **/
